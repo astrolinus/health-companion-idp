@@ -1,7 +1,6 @@
 #include <Arduino.h>
 #include <Wire.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
+#include <U8g2lib.h>
 #include <DHT.h>
 #include <Adafruit_MPU6050.h>
 #include <MAX30105.h> // SparkFun uses this class for MAX30102 too
@@ -9,7 +8,7 @@
 #include "PulseBLE.h"
 
 DHT dht(15,DHT22);
-Adafruit_SSD1306 display(128,64,&Wire,-1);
+U8G2_SSD1306_128X64_NONAME_F_SW_I2C display(U8G2_R0,22,21,U8X8_PIN_NONE);
 Adafruit_MPU6050 imu;
 MAX30105 optical;
 bool oledOK=false, imuOK=false, opticalOK=false, finger=false;
@@ -17,9 +16,52 @@ float tempC=NAN, humidity=NAN, bpm=NAN, ax=NAN, ay=NAN, az=NAN;
 uint32_t lastBeat=0, lastSample=0, ir=0;
 constexpr uint32_t CONTACT_IR=20000; // Tune for your breakout and finger position
 
-bool responds(uint8_t addr) {
-  Wire.beginTransmission(addr);
-  return Wire.endTransmission()==0;
+void oledLineLow(uint8_t pin) {
+  pinMode(pin,OUTPUT_OPEN_DRAIN);
+  digitalWrite(pin,LOW);
+}
+
+void oledLineRelease(uint8_t pin) {
+  pinMode(pin,INPUT_PULLUP);
+}
+
+bool oledResponds(uint8_t addr) {
+  constexpr uint8_t SDA_PIN=21, SCL_PIN=22;
+  oledLineRelease(SDA_PIN);
+  oledLineRelease(SCL_PIN);
+  delayMicroseconds(5);
+  oledLineLow(SDA_PIN);
+  delayMicroseconds(5);
+  oledLineLow(SCL_PIN);
+
+  uint8_t value=(addr<<1);
+  for(uint8_t bit=0;bit<8;bit++){
+    if(value&0x80) oledLineRelease(SDA_PIN);
+    else oledLineLow(SDA_PIN);
+    delayMicroseconds(5);
+    oledLineRelease(SCL_PIN);
+    delayMicroseconds(5);
+    oledLineLow(SCL_PIN);
+    value<<=1;
+  }
+
+  oledLineRelease(SDA_PIN);
+  delayMicroseconds(5);
+  oledLineRelease(SCL_PIN);
+  delayMicroseconds(5);
+  bool acknowledged=digitalRead(SDA_PIN)==LOW;
+  oledLineLow(SCL_PIN);
+  oledLineLow(SDA_PIN);
+  delayMicroseconds(5);
+  oledLineRelease(SCL_PIN);
+  delayMicroseconds(5);
+  oledLineRelease(SDA_PIN);
+  return acknowledged;
+}
+
+bool responds(TwoWire &bus,uint8_t addr) {
+  bus.beginTransmission(addr);
+  return bus.endTransmission()==0;
 }
 
 void clearPulse(){
@@ -55,34 +97,48 @@ void pollPulse(){
 
 void screen(){
   if(!oledOK) return;
-  display.clearDisplay();
-  display.setCursor(0,0);
-  display.setTextSize(1);
-  display.setTextColor(SSD1306_WHITE);
-  display.println(PulseBLE::connected.load() ? "ApolloPulse   linked" : "ApolloPulse   ready");
-  display.println();
-  if(isfinite(tempC) && isfinite(humidity)) display.printf("%.1f C   %.1f %%\n",tempC,humidity);
-  else display.println("DHT22 waiting/error");
-  if(isfinite(bpm)) display.printf("Pulse %.0f BPM\n",bpm);
-  else display.println(!opticalOK ? "MAX30102 missing" : finger ? "Measuring pulse..." : "Place fingertip");
-  if(isfinite(ax)) display.printf("Accel m/s^2\nX%6.2f Y%6.2f\nZ%6.2f",ax,ay,az);
-  else display.println("MPU6050 unavailable");
-  display.display();
+  char line[32];
+  display.clearBuffer();
+  display.setFont(u8g2_font_5x8_tf);
+  display.drawStr(0,9,PulseBLE::connected.load() ? "ApolloPulse linked" : "ApolloPulse ready");
+  if(isfinite(tempC) && isfinite(humidity)) snprintf(line,sizeof(line),"%.1f C  %.1f %%",tempC,humidity);
+  else snprintf(line,sizeof(line),"DHT22 waiting/error");
+  display.drawStr(0,19,line);
+  if(isfinite(bpm)) snprintf(line,sizeof(line),"Pulse %.0f BPM",bpm);
+  else snprintf(line,sizeof(line),"%s",!opticalOK ? "MAX30102 missing" : finger ? "Measuring pulse..." : "Place fingertip");
+  display.drawStr(0,29,line);
+  if(isfinite(ax)) snprintf(line,sizeof(line),"Accel X %5.2f",ax);
+  else snprintf(line,sizeof(line),"MPU6050 unavailable");
+  display.drawStr(0,39,line);
+  if(isfinite(ay)) snprintf(line,sizeof(line),"Y %5.2f m/s^2",ay);
+  else line[0]='\0';
+  display.drawStr(0,49,line);
+  if(isfinite(az)) snprintf(line,sizeof(line),"Z %5.2f m/s^2",az);
+  else line[0]='\0';
+  display.drawStr(0,59,line);
+  display.sendBuffer();
 }
 
 void setup(){
   Serial.begin(9600);
   dht.begin();
-  Wire.begin(21,22);
+  Wire.begin(18,19);
+  Wire1.begin(23,4);
   Wire.setClock(400000);
-  uint8_t addr=responds(0x3C)?0x3C:0x3D;
-  oledOK=responds(addr) && display.begin(SSD1306_SWITCHCAPVCC,addr,true,false);
-  imuOK=imu.begin(responds(0x68)?0x68:0x69,&Wire);
+  Wire1.setClock(400000);
+  uint8_t oledAddr=oledResponds(0x3C)?0x3C:oledResponds(0x3D)?0x3D:0;
+  oledOK=oledAddr!=0;
+  if(oledOK){
+    display.setI2CAddress(oledAddr<<1);
+    display.begin();
+  }
+  imuOK=imu.begin(responds(Wire,0x68)?0x68:0x69,&Wire);
   if(imuOK) imu.setAccelerometerRange(MPU6050_RANGE_8_G);
   PulseBLE::begin();
-  opticalOK=optical.begin(Wire,I2C_SPEED_FAST);
+  opticalOK=optical.begin(Wire1,I2C_SPEED_FAST);
   if(opticalOK) optical.setup(0x1F,2,2,100,411,4096); // red + IR, 50 FIFO samples/s
   Wire.setClock(400000);
+  Wire1.setClock(400000);
   Serial.printf("OLED=%d MPU6050=%d MAX30102=%d (1=found)\n",oledOK,imuOK,opticalOK);
   screen();
 }

@@ -15,13 +15,17 @@
 | :--- | :--- | :--- |
 | **MCU** | DOIT ESP32 DEVKIT V1 | Arduino framework via PlatformIO |
 | **DHT22** (Temp & Humidity) | `GPIO 15` (`D15`) | Data pin |
-| **SSD1306 OLED** (128x64) | `GPIO 21` (`D21` / SDA), `GPIO 22` (`D22` / SCL) | I2C address `0x3C` (or `0x3D`) |
+| **MPU6050** | `GPIO 18` (`D18` / SDA), `GPIO 19` (`D19` / SCL) | Hardware I2C bus |
+| **SSD1306 OLED** (128x64) | `GPIO 21` (`D21` / SDA), `GPIO 22` (`D22` / SCL) | Software I2C; address `0x3C` (or `0x3D`) |
+| **MAX30102** | `GPIO 23` (`D23` / SDA), `GPIO 4` (`D4` / SCL) | Second hardware I2C bus |
+
+The ESP32 DevKit has two hardware I2C controllers, so the OLED uses U8g2 software I2C to support the three separate pin pairs above.
 
 ## Current Firmware Features
 
-- Reads temperature (°C) and relative humidity (%) from the DHT22 every 2 seconds.
-- Displays live readings on the SSD1306 OLED screen.
-- Prints readings and sensor/display error messages over Serial at `115200` baud.
+- Reads temperature (°C) and relative humidity (%) from the DHT22, acceleration from the MPU6050, and pulse data from the MAX30102.
+- Displays live readings and sensor status on the SSD1306 OLED screen.
+- Prints readings and sensor/display error messages over Serial at `9600` baud.
 
 ## Dependencies
 
@@ -29,8 +33,9 @@ Managed in [platformio.ini](platformio.ini):
 
 - `adafruit/DHT sensor library@^1.4.7`
 - `adafruit/Adafruit Unified Sensor@^1.2.0`
-- `adafruit/Adafruit GFX Library@^2.0.1`
-- `adafruit/Adafruit SSD1306@^2.5.18`
+- `adafruit/Adafruit MPU6050`
+- `sparkfun/SparkFun MAX3010x Pulse and Proximity Sensor Library@1.1.2`
+- `olikraus/U8g2@^2.35.30`
 
 ## Getting Started
 
