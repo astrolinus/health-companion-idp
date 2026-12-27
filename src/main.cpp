@@ -1,9 +1,9 @@
 #include <Arduino.h>
 #include "PulseBLE.h"  // ApolloPulse V3 dashboard protocol
 #include <Wire.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
+#include <U8g2lib.h>
 #include <DHT.h>
+#include <Adafruit_MPU6050.h>
 #include "MAX30105.h"
 #include "spo2_algorithm.h"
 
@@ -14,29 +14,17 @@ constexpr uint32_t SERIAL_BAUD = 9600;
 constexpr uint8_t DHT_PIN = 15; // D15
 constexpr uint8_t DHT_TYPE = DHT22;
 
-// MPU6050 configuration (Software I2C, since ESP32 has 2 hardware I2C buses)
+// MPU6050 configuration (I2C0 / Wire)
 constexpr int MPU_SDA_PIN = 18; // D18
 constexpr int MPU_SCL_PIN = 19; // D19
 constexpr uint8_t MPU_DEFAULT_ADDR = 0x68;
 constexpr uint8_t MPU_ALT_ADDR = 0x69;
 
-// MPU6050 register addresses & scale factors (+/-2g, +/-250 deg/s)
-constexpr uint8_t MPU_REG_GYRO_CONFIG = 0x1B;
-constexpr uint8_t MPU_REG_ACCEL_CONFIG = 0x1C;
-constexpr uint8_t MPU_REG_ACCEL_XOUT_H = 0x3B;
-constexpr uint8_t MPU_REG_PWR_MGMT_1 = 0x6B;
-constexpr uint8_t MPU_REG_WHO_AM_I = 0x75;
-constexpr float ACCEL_SCALE_2G = 16384.0f;
-constexpr float GYRO_SCALE_250DPS = 131.0f;
 constexpr float GRAVITY_MPS2 = 9.80665f;
-constexpr float DEG_TO_RAD_F = PI / 180.0f;
 
-// SSD1306 OLED configuration (I2C0 / Wire)
+// SSD1306 OLED configuration (software I2C)
 constexpr int OLED_SDA_PIN = 21; // D21
 constexpr int OLED_SCL_PIN = 22; // D22
-constexpr uint8_t SCREEN_WIDTH = 128;
-constexpr uint8_t SCREEN_HEIGHT = 64;
-constexpr int8_t OLED_RESET_PIN = -1;
 constexpr uint8_t OLED_DEFAULT_ADDR = 0x3C;
 constexpr uint8_t OLED_ALT_ADDR = 0x3D;
 
@@ -53,7 +41,9 @@ constexpr unsigned long DISPLAY_INTERVAL_MS = 250;
 constexpr unsigned long SERIAL_INTERVAL_MS = 1000;
 
 DHT dht(DHT_PIN, DHT_TYPE);
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET_PIN);
+U8G2_SSD1306_128X64_NONAME_F_SW_I2C display(
+    U8G2_R0, OLED_SCL_PIN, OLED_SDA_PIN, U8X8_PIN_NONE);
+Adafruit_MPU6050 mpu;
 MAX30105 particleSensor;
 
 // Device readiness and detected I2C addresses
@@ -65,6 +55,7 @@ bool mpuValid = false;
 uint8_t mpuAddr = MPU_DEFAULT_ADDR;
 
 bool max30102Ready = false;
+bool possibleFall = false;
 
 // DHT22 state
 float temperatureC = NAN;
@@ -101,207 +92,72 @@ unsigned long lastMpuMs = 0;
 unsigned long lastDisplayMs = 0;
 unsigned long lastSerialMs = 0;
 
-// --- Open-drain Software I2C helpers for MPU6050 (D18/D19) ---
+void oledLineLow(uint8_t pin) {
+  pinMode(pin, OUTPUT_OPEN_DRAIN);
+  digitalWrite(pin, LOW);
+}
 
-inline void softI2cDelay() {
+void oledLineRelease(uint8_t pin) {
+  pinMode(pin, INPUT_PULLUP);
+}
+
+bool oledResponds(uint8_t addr) {
+  oledLineRelease(OLED_SDA_PIN);
+  oledLineRelease(OLED_SCL_PIN);
   delayMicroseconds(5);
-}
+  oledLineLow(OLED_SDA_PIN);
+  delayMicroseconds(5);
+  oledLineLow(OLED_SCL_PIN);
 
-inline void softSdaHigh() {
-  digitalWrite(MPU_SDA_PIN, HIGH);
-}
-
-inline void softSdaLow() {
-  digitalWrite(MPU_SDA_PIN, LOW);
-}
-
-inline void softSclHigh() {
-  digitalWrite(MPU_SCL_PIN, HIGH);
-  uint16_t waitUs = 0;
-  while (digitalRead(MPU_SCL_PIN) == LOW && waitUs < 500) {
-    delayMicroseconds(1);
-    waitUs++;
-  }
-}
-
-inline void softSclLow() {
-  digitalWrite(MPU_SCL_PIN, LOW);
-}
-
-void softI2cStart() {
-  softSdaHigh();
-  softI2cDelay();
-  softSclHigh();
-  softI2cDelay();
-  softSdaLow();
-  softI2cDelay();
-  softSclLow();
-  softI2cDelay();
-}
-
-void softI2cStop() {
-  softSdaLow();
-  softI2cDelay();
-  softSclHigh();
-  softI2cDelay();
-  softSdaHigh();
-  softI2cDelay();
-}
-
-bool softI2cWriteByte(uint8_t value) {
+  uint8_t value = static_cast<uint8_t>(addr << 1);
   for (uint8_t bit = 0; bit < 8; bit++) {
     if (value & 0x80) {
-      softSdaHigh();
+      oledLineRelease(OLED_SDA_PIN);
     } else {
-      softSdaLow();
+      oledLineLow(OLED_SDA_PIN);
     }
+    delayMicroseconds(5);
+    oledLineRelease(OLED_SCL_PIN);
+    delayMicroseconds(5);
+    oledLineLow(OLED_SCL_PIN);
     value <<= 1;
-    softI2cDelay();
-    softSclHigh();
-    softI2cDelay();
-    softSclLow();
   }
 
-  softSdaHigh();
-  softI2cDelay();
-  softSclHigh();
-  softI2cDelay();
-  bool ack = (digitalRead(MPU_SDA_PIN) == LOW);
-  softSclLow();
-  softI2cDelay();
-  return ack;
-}
-
-uint8_t softI2cReadByte(bool sendAck) {
-  uint8_t value = 0;
-  softSdaHigh();
-  for (uint8_t bit = 0; bit < 8; bit++) {
-    value <<= 1;
-    softI2cDelay();
-    softSclHigh();
-    softI2cDelay();
-    if (digitalRead(MPU_SDA_PIN) == HIGH) {
-      value |= 0x01;
-    }
-    softSclLow();
-  }
-
-  if (sendAck) {
-    softSdaLow();
-  } else {
-    softSdaHigh();
-  }
-  softI2cDelay();
-  softSclHigh();
-  softI2cDelay();
-  softSclLow();
-  softSdaHigh();
-  softI2cDelay();
-  return value;
-}
-
-void softI2cInit() {
-  pinMode(MPU_SDA_PIN, INPUT_PULLUP);
-  pinMode(MPU_SCL_PIN, INPUT_PULLUP);
-  digitalWrite(MPU_SDA_PIN, HIGH);
-  digitalWrite(MPU_SCL_PIN, HIGH);
-  pinMode(MPU_SDA_PIN, OUTPUT_OPEN_DRAIN | PULLUP);
-  pinMode(MPU_SCL_PIN, OUTPUT_OPEN_DRAIN | PULLUP);
-
-  // Clock out any stuck SDA state from a prior mid-transfer reset
-  for (uint8_t i = 0; i < 9 && digitalRead(MPU_SDA_PIN) == LOW; i++) {
-    softSclLow();
-    softI2cDelay();
-    softSclHigh();
-    softI2cDelay();
-  }
-  softI2cStop();
-}
-
-// --- MPU6050 register helpers over Software I2C ---
-
-bool writeMpuRegister(uint8_t addr, uint8_t reg, uint8_t val) {
-  softI2cStart();
-  bool ok = softI2cWriteByte(static_cast<uint8_t>(addr << 1));
-  if (ok) {
-    ok = softI2cWriteByte(reg);
-  }
-  if (ok) {
-    ok = softI2cWriteByte(val);
-  }
-  softI2cStop();
-  return ok;
-}
-
-bool readMpuRegisters(uint8_t addr, uint8_t startReg, uint8_t *buf, size_t len) {
-  softI2cStart();
-  if (!softI2cWriteByte(static_cast<uint8_t>(addr << 1))) {
-    softI2cStop();
-    return false;
-  }
-  if (!softI2cWriteByte(startReg)) {
-    softI2cStop();
-    return false;
-  }
-
-  softI2cStart();
-  if (!softI2cWriteByte(static_cast<uint8_t>((addr << 1) | 0x01))) {
-    softI2cStop();
-    return false;
-  }
-
-  for (size_t i = 0; i < len; i++) {
-    buf[i] = softI2cReadByte(i < (len - 1));
-  }
-  softI2cStop();
-  return true;
-}
-
-bool tryWakeMpu(uint8_t addr) {
-  for (uint8_t attempt = 0; attempt < 3; attempt++) {
-    if (writeMpuRegister(addr, MPU_REG_PWR_MGMT_1, 0x00)) {
-      return true;
-    }
-    delay(20);
-  }
-  return false;
-}
-
-// --- Hardware I2C & sensor initialization ---
-
-bool i2cDevicePresent(TwoWire &bus, uint8_t addr) {
-  bus.beginTransmission(addr);
-  return bus.endTransmission() == 0;
+  oledLineRelease(OLED_SDA_PIN);
+  delayMicroseconds(5);
+  oledLineRelease(OLED_SCL_PIN);
+  delayMicroseconds(5);
+  const bool acknowledged = digitalRead(OLED_SDA_PIN) == LOW;
+  oledLineLow(OLED_SCL_PIN);
+  oledLineLow(OLED_SDA_PIN);
+  delayMicroseconds(5);
+  oledLineRelease(OLED_SCL_PIN);
+  delayMicroseconds(5);
+  oledLineRelease(OLED_SDA_PIN);
+  return acknowledged;
 }
 
 bool initOled() {
-  if (!Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN)) {
-    Serial.println(F("Wire (OLED I2C) init failed!"));
-    return false;
-  }
-
-  if (i2cDevicePresent(Wire, OLED_DEFAULT_ADDR)) {
+  if (oledResponds(OLED_DEFAULT_ADDR)) {
     oledAddr = OLED_DEFAULT_ADDR;
-  } else if (i2cDevicePresent(Wire, OLED_ALT_ADDR)) {
+  } else if (oledResponds(OLED_ALT_ADDR)) {
     oledAddr = OLED_ALT_ADDR;
   } else {
-    Serial.println(F("SSD1306 not detected at 0x3C or 0x3D (check D21/D22)."));
+    Serial.println(F("SSD1306 not detected on software I2C pins D21/D22."));
     return false;
   }
 
-  if (!display.begin(SSD1306_SWITCHCAPVCC, oledAddr, true, false)) {
-    Serial.println(F("SSD1306 allocation/init failed!"));
+  display.setI2CAddress(oledAddr << 1);
+  if (!display.begin()) {
+    Serial.println(F("SSD1306 initialization failed."));
     return false;
   }
 
-  display.cp437(true);
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-  display.setTextSize(1);
-  display.setCursor(0, 0);
-  display.println(F("AI Health Monitor"));
-  display.println(F("Initializing..."));
-  display.display();
+  display.setFont(u8g2_font_5x8_tf);
+  display.clearBuffer();
+  display.drawStr(0, 8, "AI Health Monitor");
+  display.drawStr(0, 18, "Initializing...");
+  display.sendBuffer();
 
   Serial.print(F("SSD1306 initialized at 0x"));
   Serial.println(oledAddr, HEX);
@@ -309,39 +165,35 @@ bool initOled() {
 }
 
 bool initMpu() {
-  softI2cInit();
+  if (!Wire.begin(MPU_SDA_PIN, MPU_SCL_PIN)) {
+    Serial.println(F("Wire (MPU6050 I2C) init failed."));
+    return false;
+  }
+  Wire.setClock(400000);
 
-  if (tryWakeMpu(MPU_DEFAULT_ADDR)) {
+  if (mpu.begin(MPU_DEFAULT_ADDR, &Wire)) {
     mpuAddr = MPU_DEFAULT_ADDR;
-  } else if (tryWakeMpu(MPU_ALT_ADDR)) {
+  } else if (mpu.begin(MPU_ALT_ADDR, &Wire)) {
     mpuAddr = MPU_ALT_ADDR;
   } else {
-    Serial.println(F("MPU6050 not found! Check SDA=D18, SCL=D19, and power."));
+    Serial.println(F("MPU6050 not found on D18/D19."));
     return false;
   }
 
-  // Configure +/-2g accelerometer and +/-250 deg/s gyroscope full-scale ranges
-  writeMpuRegister(mpuAddr, MPU_REG_ACCEL_CONFIG, 0x00);
-  writeMpuRegister(mpuAddr, MPU_REG_GYRO_CONFIG, 0x00);
-  delay(20);
+  mpu.setAccelerometerRange(MPU6050_RANGE_2_G);
+  mpu.setGyroRange(MPU6050_RANGE_250_DEG);
+  mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
 
-  uint8_t whoAmI = 0;
   Serial.print(F("MPU6050 initialized at 0x"));
-  Serial.print(mpuAddr, HEX);
-  if (readMpuRegisters(mpuAddr, MPU_REG_WHO_AM_I, &whoAmI, 1)) {
-    Serial.print(F(" (WHO_AM_I=0x"));
-    Serial.print(whoAmI, HEX);
-    Serial.print(F(")"));
-  }
-  Serial.println();
+  Serial.println(mpuAddr, HEX);
   return true;
 }
-
 bool initMax30102() {
   if (!Wire1.begin(MAX_SDA_PIN, MAX_SCL_PIN)) {
     Serial.println(F("Wire1 (MAX30102 I2C) init failed!"));
     return false;
   }
+  Wire1.setClock(400000);
 
   bool found = particleSensor.begin(Wire1, I2C_SPEED_FAST);
   if (!found) {
@@ -398,30 +250,17 @@ void readMpu() {
     return;
   }
 
-  uint8_t buf[14];
-  if (!readMpuRegisters(mpuAddr, MPU_REG_ACCEL_XOUT_H, buf, sizeof(buf))) {
-    mpuValid = false;
-    return;
-  }
+  sensors_event_t accelEvent, gyroEvent, tempEvent;
+  mpu.getEvent(&accelEvent, &gyroEvent, &tempEvent);
 
-  int16_t rawAx = static_cast<int16_t>((buf[0] << 8) | buf[1]);
-  int16_t rawAy = static_cast<int16_t>((buf[2] << 8) | buf[3]);
-  int16_t rawAz = static_cast<int16_t>((buf[4] << 8) | buf[5]);
-  int16_t rawGx = static_cast<int16_t>((buf[8] << 8) | buf[9]);
-  int16_t rawGy = static_cast<int16_t>((buf[10] << 8) | buf[11]);
-  int16_t rawGz = static_cast<int16_t>((buf[12] << 8) | buf[13]);
-
-  accelX = (rawAx / ACCEL_SCALE_2G) * GRAVITY_MPS2;
-  accelY = (rawAy / ACCEL_SCALE_2G) * GRAVITY_MPS2;
-  accelZ = (rawAz / ACCEL_SCALE_2G) * GRAVITY_MPS2;
-
-  gyroX = (rawGx / GYRO_SCALE_250DPS) * DEG_TO_RAD_F;
-  gyroY = (rawGy / GYRO_SCALE_250DPS) * DEG_TO_RAD_F;
-  gyroZ = (rawGz / GYRO_SCALE_250DPS) * DEG_TO_RAD_F;
-
+  accelX = accelEvent.acceleration.x;
+  accelY = accelEvent.acceleration.y;
+  accelZ = accelEvent.acceleration.z;
+  gyroX = gyroEvent.gyro.x;
+  gyroY = gyroEvent.gyro.y;
+  gyroZ = gyroEvent.gyro.z;
   mpuValid = true;
 }
-
 void updateMax30102() {
   if (!max30102Ready) {
     return;
@@ -488,87 +327,51 @@ void updateDisplay() {
     return;
   }
 
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-  display.setTextSize(1);
+  char line[32];
+  display.clearBuffer();
+  display.setFont(u8g2_font_5x8_tf);
 
-  // Header
-  display.setCursor(0, 0);
-  display.println(F("AI Health Monitor"));
-  display.drawFastHLine(0, 8, SCREEN_WIDTH, SSD1306_WHITE);
+  snprintf(line, sizeof(line), "%s",
+           PulseBLE::connected.load() ? "AI Health Monitor  BLE" : "AI Health Monitor");
+  display.drawStr(0, 8, line);
 
-  // DHT22 row (y = 10..16)
-  display.setCursor(0, 10);
   if (dhtValid) {
-    display.print(F("T:"));
-    display.print(temperatureC, 1);
-    display.write(248); // CP437 degree symbol
-    display.print(F("C  H:"));
-    display.print(humidityPct, 1);
-    display.println(F("%"));
+    snprintf(line, sizeof(line), "T %.1fC  H %.1f%%", temperatureC, humidityPct);
   } else {
-    display.println(F("DHT22: Read Error"));
+    snprintf(line, sizeof(line), "DHT22: read error");
   }
+  display.drawStr(0, 18, line);
 
-  // MAX30102 row (y = 19..25)
-  display.setCursor(0, 19);
   if (!max30102Ready) {
-    display.println(F("MAX30102: Not Found"));
+    snprintf(line, sizeof(line), "MAX30102: not found");
   } else if (!fingerDetected) {
-    display.println(F("Pulse: Place finger"));
+    snprintf(line, sizeof(line), "Pulse: place finger");
   } else if (sampleCount < BUFFER_SIZE) {
-    uint8_t progress = (sampleCount * 100) / BUFFER_SIZE;
-    display.print(F("Pulse: Meas ("));
-    display.print(progress);
-    display.println(F("%)"));
+    snprintf(line, sizeof(line), "Pulse: sampling %u%%",
+             static_cast<unsigned>((sampleCount * 100U) / BUFFER_SIZE));
   } else {
-    display.print(F("HR:"));
-    if (isValidHeartRate()) {
-      display.print(heartRate);
-    } else {
-      display.print(F("--"));
-    }
-    display.print(F("bpm SpO2:"));
-    if (isValidSpo2()) {
-      display.print(spo2);
-    } else {
-      display.print(F("--"));
-    }
-    display.println(F("%"));
+    snprintf(line, sizeof(line), "HR %ld  SpO2 %ld%%",
+             isValidHeartRate() ? static_cast<long>(heartRate) : -1L,
+             isValidSpo2() ? static_cast<long>(spo2) : -1L);
   }
+  display.drawStr(0, 28, line);
 
-  display.drawFastHLine(0, 28, SCREEN_WIDTH, SSD1306_WHITE);
-
-  // MPU6050 section (y = 31..63)
-  if (!mpuReady) {
-    display.setCursor(0, 34);
-    display.println(F("MPU6050: Not Found"));
-    display.setCursor(0, 45);
-    display.println(F("Check D18/D19"));
-  } else if (!mpuValid) {
-    display.setCursor(0, 34);
-    display.println(F("MPU6050: Read Err"));
-    display.setCursor(0, 45);
-    display.println(F("Check D18/D19"));
+  if (mpuReady && mpuValid) {
+    snprintf(line, sizeof(line), "A %.1f %.1f %.1f", accelX, accelY, accelZ);
   } else {
-    char lineBuf[24];
-
-    display.setCursor(0, 31);
-    display.println(F("Acc(m/s2):"));
-    snprintf(lineBuf, sizeof(lineBuf), "%.1f, %.1f, %.1f", accelX, accelY, accelZ);
-    display.setCursor(0, 40);
-    display.println(lineBuf);
-
-    display.setCursor(0, 49);
-    display.println(F("Gyr(rad/s):"));
-    snprintf(lineBuf, sizeof(lineBuf), "%.2f, %.2f, %.2f", gyroX, gyroY, gyroZ);
-    display.setCursor(0, 57);
-    display.println(lineBuf);
+    snprintf(line, sizeof(line), "MPU6050: unavailable");
   }
+  display.drawStr(0, 38, line);
 
-  display.display();
+  if (mpuReady && mpuValid) {
+    snprintf(line, sizeof(line), "G %.2f %.2f %.2f", gyroX, gyroY, gyroZ);
+  } else {
+    line[0] = '\0';
+  }
+  display.drawStr(0, 48, line);
+  display.drawStr(0, 58, possibleFall ? "Possible fall detected" : "Fall check active");
+  display.sendBuffer();
 }
-
 void printSerial() {
   if (dhtValid) {
     Serial.print(F("Temp: "));
@@ -667,8 +470,6 @@ bool motionEvent(unsigned long now) {
   }
   return phase==3;
 }
-bool possibleFall=false;
-
 // Send seven dashboard channels without polling sensors again.
 // PulseBLE encodes NAN as "unavailable" and restarts advertising after disconnect.
 void updateBluetooth(unsigned long now) {
