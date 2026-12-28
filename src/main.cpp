@@ -3,7 +3,6 @@
 #include <Wire.h>
 #include <U8g2lib.h>
 #include <DHT.h>
-#include <Adafruit_MPU6050.h>
 #include "MAX30105.h"
 #include "spo2_algorithm.h"
 
@@ -20,7 +19,17 @@ constexpr int MPU_SCL_PIN = 19; // D19
 constexpr uint8_t MPU_DEFAULT_ADDR = 0x68;
 constexpr uint8_t MPU_ALT_ADDR = 0x69;
 
+// MPU6050 registers & scale factors (+/-2g, +/-250 deg/s)
+constexpr uint8_t MPU_REG_CONFIG = 0x1A;
+constexpr uint8_t MPU_REG_GYRO_CONFIG = 0x1B;
+constexpr uint8_t MPU_REG_ACCEL_CONFIG = 0x1C;
+constexpr uint8_t MPU_REG_ACCEL_XOUT_H = 0x3B;
+constexpr uint8_t MPU_REG_PWR_MGMT_1 = 0x6B;
+constexpr uint8_t MPU_REG_WHO_AM_I = 0x75;
+constexpr float ACCEL_SCALE_2G = 16384.0f;
+constexpr float GYRO_SCALE_250DPS = 131.0f;
 constexpr float GRAVITY_MPS2 = 9.80665f;
+constexpr float DEG_TO_RAD_F = PI / 180.0f;
 
 // SSD1306 OLED configuration (software I2C)
 constexpr int OLED_SDA_PIN = 21; // D21
@@ -43,7 +52,6 @@ constexpr unsigned long SERIAL_INTERVAL_MS = 1000;
 DHT dht(DHT_PIN, DHT_TYPE);
 U8G2_SSD1306_128X64_NONAME_F_SW_I2C display(
     U8G2_R0, OLED_SCL_PIN, OLED_SDA_PIN, U8X8_PIN_NONE);
-Adafruit_MPU6050 mpu;
 MAX30105 particleSensor;
 
 // Device readiness and detected I2C addresses
@@ -164,28 +172,69 @@ bool initOled() {
   return true;
 }
 
+uint8_t writeMpuRegister(uint8_t addr, uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission(true);
+}
+
+bool readMpuRegister(uint8_t addr, uint8_t reg, uint8_t &val) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.endTransmission(false);
+  if (Wire.requestFrom(addr, static_cast<uint8_t>(1)) != 1 || Wire.available() < 1) {
+    return false;
+  }
+  val = static_cast<uint8_t>(Wire.read());
+  return true;
+}
+
+bool tryWakeMpu(uint8_t addr, uint8_t &lastStatus) {
+  for (uint8_t attempt = 0; attempt < 3; attempt++) {
+    lastStatus = writeMpuRegister(addr, MPU_REG_PWR_MGMT_1, 0x00);
+    if (lastStatus == 0) {
+      return true;
+    }
+    delay(20);
+  }
+  return false;
+}
+
 bool initMpu() {
   if (!Wire.begin(MPU_SDA_PIN, MPU_SCL_PIN)) {
     Serial.println(F("Wire (MPU6050 I2C) init failed."));
     return false;
   }
-  Wire.setClock(400000);
 
-  if (mpu.begin(MPU_DEFAULT_ADDR, &Wire)) {
+  // Wake MPU6050 directly without strict WHO_AM_I == 0x68 filtering so compatible clones work
+  uint8_t status = 0;
+  if (tryWakeMpu(MPU_DEFAULT_ADDR, status)) {
     mpuAddr = MPU_DEFAULT_ADDR;
-  } else if (mpu.begin(MPU_ALT_ADDR, &Wire)) {
+  } else if (tryWakeMpu(MPU_ALT_ADDR, status)) {
     mpuAddr = MPU_ALT_ADDR;
   } else {
-    Serial.println(F("MPU6050 not found on D18/D19."));
+    Serial.print(F("MPU6050 not found on D18/D19 (I2C status="));
+    Serial.print(status);
+    Serial.println(F(")."));
     return false;
   }
 
-  mpu.setAccelerometerRange(MPU6050_RANGE_2_G);
-  mpu.setGyroRange(MPU6050_RANGE_250_DEG);
-  mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+  // Configure +/-2g accel, +/-250 deg/s gyro, and 21 Hz DLPF
+  writeMpuRegister(mpuAddr, MPU_REG_CONFIG, 0x04);
+  writeMpuRegister(mpuAddr, MPU_REG_ACCEL_CONFIG, 0x00);
+  writeMpuRegister(mpuAddr, MPU_REG_GYRO_CONFIG, 0x00);
+  delay(20);
 
+  uint8_t whoAmI = 0;
   Serial.print(F("MPU6050 initialized at 0x"));
-  Serial.println(mpuAddr, HEX);
+  Serial.print(mpuAddr, HEX);
+  if (readMpuRegister(mpuAddr, MPU_REG_WHO_AM_I, whoAmI)) {
+    Serial.print(F(" (WHO_AM_I=0x"));
+    Serial.print(whoAmI, HEX);
+    Serial.print(F(")"));
+  }
+  Serial.println();
   return true;
 }
 bool initMax30102() {
@@ -250,15 +299,34 @@ void readMpu() {
     return;
   }
 
-  sensors_event_t accelEvent, gyroEvent, tempEvent;
-  mpu.getEvent(&accelEvent, &gyroEvent, &tempEvent);
+  Wire.beginTransmission(mpuAddr);
+  Wire.write(MPU_REG_ACCEL_XOUT_H);
+  Wire.endTransmission(false);
 
-  accelX = accelEvent.acceleration.x;
-  accelY = accelEvent.acceleration.y;
-  accelZ = accelEvent.acceleration.z;
-  gyroX = gyroEvent.gyro.x;
-  gyroY = gyroEvent.gyro.y;
-  gyroZ = gyroEvent.gyro.z;
+  if (Wire.requestFrom(mpuAddr, static_cast<uint8_t>(14)) != 14 || Wire.available() < 14) {
+    mpuValid = false;
+    return;
+  }
+
+  uint8_t buf[14];
+  for (int i = 0; i < 14; i++) {
+    buf[i] = static_cast<uint8_t>(Wire.read());
+  }
+
+  const int16_t rawAx = static_cast<int16_t>((buf[0] << 8) | buf[1]);
+  const int16_t rawAy = static_cast<int16_t>((buf[2] << 8) | buf[3]);
+  const int16_t rawAz = static_cast<int16_t>((buf[4] << 8) | buf[5]);
+  const int16_t rawGx = static_cast<int16_t>((buf[8] << 8) | buf[9]);
+  const int16_t rawGy = static_cast<int16_t>((buf[10] << 8) | buf[11]);
+  const int16_t rawGz = static_cast<int16_t>((buf[12] << 8) | buf[13]);
+
+  accelX = (rawAx / ACCEL_SCALE_2G) * GRAVITY_MPS2;
+  accelY = (rawAy / ACCEL_SCALE_2G) * GRAVITY_MPS2;
+  accelZ = (rawAz / ACCEL_SCALE_2G) * GRAVITY_MPS2;
+
+  gyroX = (rawGx / GYRO_SCALE_250DPS) * DEG_TO_RAD_F;
+  gyroY = (rawGy / GYRO_SCALE_250DPS) * DEG_TO_RAD_F;
+  gyroZ = (rawGz / GYRO_SCALE_250DPS) * DEG_TO_RAD_F;
   mpuValid = true;
 }
 void updateMax30102() {
